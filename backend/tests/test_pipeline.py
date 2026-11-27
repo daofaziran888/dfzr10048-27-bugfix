@@ -679,3 +679,361 @@ class TestDataEdgeCases:
         resolver = VersionConflictResolver()
         ok, msg = resolver.set_effective("NO-TASK", 1)
         assert not ok
+
+class TestQuotaClaimSettlement:
+    """配额领用结算：排队保留原分钟、放行校验分钟、回执幂等。"""
+
+    def test_queue_keeps_requested_minutes(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        slot = mgr.get_slot("渠道K", "E")
+        slot.used_minutes = 5  # 余额 0：两项都只能排队
+        mgr.consume("渠道K", "E", "A", 8)
+        mgr.consume("渠道K", "E", "B", 4)
+        assert [c.minutes for c in slot.queue] == [8, 4]
+        assert slot.available() == 0
+
+    def test_claim_that_fits_is_granted_without_queueing(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        ok, _ = mgr.consume("渠道K", "E", "B", 4)
+        assert ok
+        slot = mgr.get_slot("渠道K", "E")
+        assert list(slot.queue) == []
+        assert slot.available() == 1
+
+    def test_release_grants_only_affordable_minutes(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        slot = mgr.get_slot("渠道K", "E")
+        slot.used_minutes = 5
+        mgr.consume("渠道K", "E", "A", 8)
+        mgr.consume("渠道K", "E", "B", 4)
+        record = mgr.release("渠道K", "E", "R1", "late", 4)
+        assert [c["task_id"] for c in record["granted"]] == ["B"]
+        assert [c["task_id"] for c in record["waiting"]] == ["A"]
+        assert slot.used_minutes == 5
+        assert slot.available() == 0
+
+    def test_duplicate_release_receipt_is_idempotent(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        slot = mgr.get_slot("渠道K", "E")
+        slot.used_minutes = 5
+        mgr.consume("渠道K", "E", "A", 8)
+        first = mgr.release("渠道K", "E", "R1", "late", 5)
+        second = mgr.release("渠道K", "E", "R1", "late", 5)
+        assert first["released_minutes"] == 5
+        assert second["duplicate"] is True
+        assert second["effective_minutes"] == 0
+        # 释放 5 分钟后余额 5，但 A 需要 8 分钟，仍应继续排队
+        assert slot.used_minutes == 0
+        assert slot.available() == 5
+        assert [c.task_id for c in slot.queue] == ["A"]
+        assert slot.queue[0].minutes == 8
+
+    def test_start_requires_granted_claim(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        slot = mgr.get_slot("渠道K", "E")
+        slot.used_minutes = 5
+        mgr.consume("渠道K", "E", "A", 8)
+        ok, msg, _ = mgr.start_task("A")
+        assert not ok
+        assert "排队" in msg
+
+    def test_other_engine_does_not_use_balance(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        mgr.register_slot("渠道K", "F", 20)
+        slot_e = mgr.get_slot("渠道K", "E")
+        slot_e.used_minutes = 5
+        mgr.consume("渠道K", "E", "A", 8)
+        ok, _ = mgr.consume("渠道K", "F", "A", 4)
+        assert ok
+        assert slot_e.available() == 0
+        assert mgr.get_slot("渠道K", "F").available() == 16
+
+    def test_settle_once_success_then_abandon_rejected(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 10)
+        claim, _ = mgr.reserve("渠道K", "E", "A", 4)
+        ok, _, _ = mgr.settle(claim.claim_id, "success")
+        assert ok
+        ok2, msg2, _ = mgr.settle(claim.claim_id, "abandon")
+        assert not ok2
+        assert "不得重复结算" in msg2
+        assert mgr.get_slot("渠道K", "E").used_minutes == 4
+
+    def test_abandon_refunds_and_next_item_vies_balance(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        claim_a, _ = mgr.reserve("渠道K", "E", "A", 4)
+        claim_b, _ = mgr.reserve("渠道K", "E", "B", 4)
+        assert claim_b.status == "等待中"
+        ok, msg, view = mgr.settle(claim_a.claim_id, "abandon")
+        assert ok
+        assert view["next_available_minutes"] == 5
+        assert claim_b.status == "已放行"
+
+    def test_interrupted_claim_keeps_reason(self):
+        mgr = TranscribeQuotaManager()
+        mgr.register_slot("渠道K", "E", 5)
+        slot = mgr.get_slot("渠道K", "E")
+        slot.used_minutes = 5
+        claim, _ = mgr.reserve("渠道K", "E", "A", 8)
+        ok, _, view = mgr.settle(claim.claim_id, "interrupt", reason="额度等待中断：回执缺失")
+        assert ok
+        assert view["status"] == "已中断"
+        assert "回执缺失" in view["reason"]
+
+
+class TestQuotaServices:
+    """配额服务与转写任务服务共享同一份领用结算结果。"""
+
+    def setup_method(self):
+        from app.pipeline.quota_registry import reset_shared_quota_manager
+        reset_shared_quota_manager()
+
+    def _seed(self):
+        from app.services.transcribe_quota import TranscribeQuotaService
+        from app.services.transcribe_task import TranscribeTaskService
+        quota = TranscribeQuotaService()
+        task = TranscribeTaskService()
+        quota.create_entry({
+            "配额编号": "TRQT-K-E", "来源渠道": "渠道K", "转写引擎": "引擎E",
+            "日配额分钟": "5", "已用分钟": "5",
+        })
+        for tid in ("A", "B"):
+            task.create_entry({
+                "任务编号": tid, "关联分片": "SHRD-0001", "转写引擎": "引擎E",
+            })
+        return quota, task
+
+    def test_page_and_task_share_settlement_result(self):
+        quota, task = self._seed()
+        claim_a = quota.claim("A", 8)
+        claim_b = quota.claim("B", 4)
+        assert claim_a["status"] == "等待中"
+        assert claim_a["required_minutes"] == 8
+        assert claim_b["required_minutes"] == 4
+        assert "额度不足" in claim_a["reason"]
+
+        release = quota.release_receipt("R1", "late", 4, channel="渠道K", engine="引擎E")
+        assert [c["task_id"] for c in release["granted"]] == ["B"]
+        assert release["available_minutes"] == 0
+
+        denied = task.produce_transcription("A", 10, 0.9, 60)
+        assert not denied[0]
+        assert "尚未获许可" in denied[1]
+
+        produced = task.produce_transcription("B", 10, 0.9, 60)
+        assert produced[0]
+        repeat = task.produce_transcription("B", 10, 0.9, 60)
+        assert not repeat[0]
+        assert "不得重复报结果" in repeat[1]
+
+        balance = quota.balance_view(channel="渠道K", engine="引擎E")[0]
+        assert balance["used_minutes"] == 5
+        assert balance["available_minutes"] == 0
+        assert balance["queued_count"] == 1
+
+        info = task.claim_info("B")
+        assert info["claim"]["outcome"] == "success"
+        assert info["next_available_minutes"] == 0
+
+    def test_second_engine_does_not_touch_engine_balance(self):
+        quota, task = self._seed()
+        quota.claim("A", 8)
+        quota.claim("B", 4)
+        other = quota.claim("A", 4, channel="渠道K", engine="引擎F")
+        assert other["status"] == "已拒绝" or other["status"] in ("已放行", "已拒绝")
+        # 引擎 F 没有登记配额条目时拒绝；登记后放行且不动引擎 E 的余额
+        quota.create_entry({
+            "配额编号": "TRQT-K-F", "来源渠道": "渠道K", "转写引擎": "引擎F",
+            "日配额分钟": "20", "已用分钟": "0",
+        })
+        granted = quota.claim("A", 4, channel="渠道K", engine="引擎F")
+        assert granted["status"] == "已放行"
+        e_balance = quota.balance_view(channel="渠道K", engine="引擎E")[0]
+        f_balance = quota.balance_view(channel="渠道K", engine="引擎F")[0]
+        assert e_balance["available_minutes"] == 0
+        assert f_balance["used_minutes"] == 4
+        assert e_balance["queued_count"] == 2
+
+    def test_repeated_abandon_settles_once(self):
+        quota, task = self._seed()
+        quota.claim("A", 5)  # 余额 0，排队
+        first = task.abandon_claim("A", "执行端放弃")
+        assert first[0]
+        second = task.abandon_claim("A", "执行端放弃")
+        assert not second[0]
+        assert "不得重复结算" in second[1]
+
+    def test_interrupt_reason_is_visible_on_task(self):
+        quota, task = self._seed()
+        quota.claim("A", 8)
+        ok, _, _ = task.interrupt_claim("A", "额度等待中断：可用分钟不足")
+        assert ok
+        info = task.claim_info("A")
+        assert info["claim"]["status"] == "已中断"
+        assert "可用分钟不足" in info["reason"]
+
+
+class TestQuotaRoutes:
+    """HTTP 层：配额页与转写任务接口走同一份结算事实。"""
+
+    def setup_method(self):
+        from app.pipeline.quota_registry import reset_shared_quota_manager
+        reset_shared_quota_manager()
+
+    def test_full_flow_over_routes(self):
+        from app.routers.quota import (
+            create_claim,
+            task_claim,
+            list_queue,
+            produce_task,
+            register_release,
+        )
+        from app.schemas import ProducePayload, QuotaClaimPayload, QuotaReleasePayload
+        from app.services import service_for
+
+        quota = service_for("transcribe_quota")
+        task = service_for("transcribe_task")
+        quota.create_entry({
+            "配额编号": "TRQT-K-E2", "来源渠道": "渠道K2", "转写引擎": "引擎E",
+            "日配额分钟": "5", "已用分钟": "5",
+        })
+        for tid in ("A", "B"):
+            task.create_entry({
+                "任务编号": tid, "关联分片": "SHRD-0001", "转写引擎": "引擎E",
+            })
+
+        claim_a = create_claim(QuotaClaimPayload(
+            task_id="A", minutes=8, channel="渠道K2", engine="引擎E"))
+        claim_b = create_claim(QuotaClaimPayload(
+            task_id="B", minutes=4, channel="渠道K2", engine="引擎E"))
+        assert claim_a.ok is False
+        assert claim_a.entry["required_minutes"] == 8
+        assert claim_b.ok is False
+
+        queue = list_queue(channel="渠道K2", engine=None)["items"]
+        assert [item["task_id"] for item in queue] == ["A", "B"]
+        assert queue[0]["required_minutes"] == 8
+        assert "额度不足" in queue[0]["waiting_reason"]
+
+        release = register_release(QuotaReleasePayload(
+            receipt_id="R9", task_id="late", minutes=4,
+            channel="渠道K2", engine="引擎E",
+        ))
+        assert release.ok
+        assert [c["task_id"] for c in release.entry["granted"]] == ["B"]
+
+        repeat_release = register_release(QuotaReleasePayload(
+            receipt_id="R9", task_id="late", minutes=4,
+            channel="渠道K2", engine="引擎E",
+        ))
+        assert repeat_release.entry["duplicate"] is True
+        assert repeat_release.entry["effective_minutes"] == 0
+
+        denied = produce_task(
+            "A", ProducePayload(line_count=10, avg_confidence=0.9, elapsed_seconds=60))
+        assert denied.ok is False
+        assert "尚未获许可" in denied.message
+
+        produced = produce_task(
+            "B", ProducePayload(line_count=10, avg_confidence=0.9, elapsed_seconds=60))
+        assert produced.ok is True
+        again = produce_task(
+            "B", ProducePayload(line_count=10, avg_confidence=0.9, elapsed_seconds=60))
+        assert again.ok is False
+
+        info = task_claim("B")
+        assert info["next_available_minutes"] == 0
+        assert info["claim"]["outcome"] == "success"
+
+
+class TestQuotaPageActions:
+    """配额页与转写任务页的动作入口都走同一套领用结算校验。"""
+
+    def setup_method(self):
+        from app.pipeline.quota_registry import reset_shared_quota_manager
+        reset_shared_quota_manager()
+
+    def test_adjust_quota_releases_waiting_item(self):
+        from app.services import service_for
+        quota = service_for("transcribe_quota")
+        entry, _ = quota.create_entry({
+            "配额编号": "TRQT-ADJ", "来源渠道": "渠道J", "转写引擎": "引擎J",
+            "日配额分钟": "5", "已用分钟": "5",
+        })
+        quota.claim("A", 8, channel="渠道J", engine="引擎J")
+        assert quota.queue_view(channel="渠道J")[0]["required_minutes"] == 8
+        ok, msg = quota.run_action(entry["id"], "调整配额", {"日配额分钟": "20"})
+        assert ok
+        assert quota.queue_view(channel="渠道J") == []
+        balance = quota.balance_view(channel="渠道J", engine="引擎J")[0]
+        assert balance["used_minutes"] == 13
+        assert balance["available_minutes"] == 7
+
+    def test_freeze_updates_waiting_reason(self):
+        from app.services import service_for
+        quota = service_for("transcribe_quota")
+        entry, _ = quota.create_entry({
+            "配额编号": "TRQT-FRZ", "来源渠道": "渠道H", "转写引擎": "引擎H",
+            "日配额分钟": "5", "已用分钟": "5",
+        })
+        quota.claim("A", 8, channel="渠道H", engine="引擎H")
+        ok, msg = quota.run_action(entry["id"], "冻结配额", {})
+        assert ok
+        waiting = quota.queue_view(channel="渠道H")[0]
+        assert "冻结" in waiting["waiting_reason"]
+        balance = quota.balance_view(channel="渠道H", engine="引擎H")[0]
+        assert balance["frozen"] is True
+
+
+class TestTaskActionEntry:
+    """转写任务页的“启动转写/确认产出”同样受许可约束。"""
+
+    def setup_method(self):
+        from app.pipeline.quota_registry import reset_shared_quota_manager
+        reset_shared_quota_manager()
+
+    def test_action_confirm_output_blocked_without_claim(self):
+        from app.services import service_for
+        quota = service_for("transcribe_quota")
+        task = service_for("transcribe_task")
+        quota.create_entry({
+            "配额编号": "TRQT-ACT", "来源渠道": "渠道G", "转写引擎": "引擎G",
+            "日配额分钟": "5", "已用分钟": "5",
+        })
+        entry, _ = task.create_entry({
+            "任务编号": "G-1", "关联分片": "SHRD-0001", "转写引擎": "引擎G",
+            "输出文本行数": "10", "平均置信度": "0.9", "转写耗时": "60",
+        })
+        quota.claim("G-1", 8, channel="渠道G", engine="引擎G")
+        blocked, msg = task.run_action(entry["id"], "确认产出", {})
+        assert blocked is None
+        assert "尚未获许可" in msg
+
+    def test_action_start_then_produce(self):
+        from app.services import service_for
+        quota = service_for("transcribe_quota")
+        task = service_for("transcribe_task")
+        quota.create_entry({
+            "配额编号": "TRQT-ACT2", "来源渠道": "渠道G2", "转写引擎": "引擎G2",
+            "日配额分钟": "20", "已用分钟": "0",
+        })
+        entry, _ = task.create_entry({
+            "任务编号": "G-2", "关联分片": "SHRD-0001", "转写引擎": "引擎G2",
+            "输出文本行数": "10", "平均置信度": "0.9", "转写耗时": "60",
+        })
+        quota.claim("G-2", 5, channel="渠道G2", engine="引擎G2")
+        started, start_msg = task.run_action(entry["id"], "启动转写", {})
+        assert started is not None
+        produced, produce_msg = task.run_action(entry["id"], "确认产出", {})
+        assert produced is not None
+        assert produced["status"] == "已产出"
+        balance = quota.balance_view(channel="渠道G2", engine="引擎G2")[0]
+        assert balance["used_minutes"] == 5
+        assert balance["available_minutes"] == 15

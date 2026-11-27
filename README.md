@@ -81,5 +81,24 @@ npm run dev
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
 
+## 转写配额领用
+
+配额页与转写任务共用 `app/pipeline/quota_registry.py` 里的同一份领用结算事实，
+配额页看到的余额就是产出入口校验的余额。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/quota/balances` | 按渠道+引擎查看日配额、已用、实际可用与排队数 |
+| `GET /api/quota/queue` | 待领列表：原申请分钟、所需分钟、可用分钟、等待/拒绝原因 |
+| `POST /api/quota/claims` | 领用额度；余额不足时按原分钟入队并返回拒绝原因 |
+| `POST /api/quota/releases` | 释放额度的迟到回执，按回执号幂等，只放行够分钟数的排队项 |
+| `POST /api/quota/tasks/{task_id}/start` | 实际开工校验，排队中或已结算不得开工 |
+| `POST /api/quota/tasks/{task_id}/produce` | 产出入口，未获许可不得确认，成功后结算且只结算一次 |
+| `POST /api/quota/tasks/{task_id}/abandon` | 执行端放弃，退回额度并只结算一次 |
+| `POST /api/quota/tasks/{task_id}/interrupt` | 额度等待中断/放行失败，登记可查询的异常原因 |
+| `GET /api/quota/tasks/{task_id}` | 核对许可状态、所需分钟、下一项实际可用分钟与拒绝原因 |
+
+不同转写引擎各自独立计量，同一渠道的另一个引擎领用不会占用本引擎余额。
+
 领域：数据工程
 子方向：数据采集、爬虫与RPA

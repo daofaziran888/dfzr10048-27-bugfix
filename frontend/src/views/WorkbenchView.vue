@@ -37,6 +37,14 @@
       <button class="btn ghost" data-testid="reset" type="button" @click="resetFilters">重置条件</button>
     </form>
 
+    <QuotaPanel
+      v-if="meta.key === 'transcribe_quota'"
+      :channel="quotaChannel"
+      :engine="quotaEngine"
+      @refresh="reload"
+    />
+    <TaskClaimPanel v-if="meta.key === 'transcribe_task'" @changed="reload" />
+
     <table class="data-table">
       <thead>
         <tr>
@@ -103,6 +111,8 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
+import QuotaPanel from '@/components/QuotaPanel.vue'
+import TaskClaimPanel from '@/components/TaskClaimPanel.vue'
 import type { EntryRow } from '@/data/types'
 
 const props = defineProps<{ moduleKey: string }>()
@@ -112,6 +122,8 @@ const total = ref(0)
 const errorMessage = ref('')
 const filters = ref<Record<string, string>>({})
 const filterFields = meta.fields.slice(0, 3)
+const quotaChannel = computed(() => filters.value['来源渠道']?.trim() || undefined)
+const quotaEngine = computed(() => filters.value['转写引擎']?.trim() || undefined)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})

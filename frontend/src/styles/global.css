@@ -70,3 +70,18 @@ body { margin: 0; background: #f6f8fb; color: #1f2937; }
 .analysis-chart { display: flex; align-items: flex-end; gap: 8px; height: 160px; padding: 12px 0; }
 .analysis-bar { flex: 1; border-radius: 4px 4px 0 0; background: var(--brand); min-width: 24px; position: relative; transition: height 0.4s; }
 .analysis-bar span { position: absolute; bottom: -20px; left: 50%; transform: translateX(-50%); font-size: 10px; color: var(--muted); white-space: nowrap; }
+/* 配额领用与结算核对 */
+.quota-panel { background: #fff; border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+.quota-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.quota-head h3 { margin: 0; font-size: 14px; }
+.quota-subtitle { margin: 14px 0 6px; font-size: 13px; color: var(--muted); }
+.quota-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.quota-field input { padding: 6px 10px; border: 1px solid var(--border); border-radius: 6px; width: 140px; }
+.quota-message { margin: 8px 0; font-size: 13px; color: #b42318; }
+.quota-reason { color: #b42318; }
+.claim-detail { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px; margin: 12px 0 0; }
+.claim-detail dt { font-size: 12px; color: var(--muted); }
+.claim-detail dd { margin: 2px 0 0; font-size: 13px; }
+.claim-reason { grid-column: 1 / -1; }
+.quota-release { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; margin: 10px 0 0; }
+.quota-release .quota-subtitle { margin: 0; align-self: center; }
